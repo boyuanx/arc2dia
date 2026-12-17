@@ -726,7 +726,7 @@ def run(a):
                 die(f"{app} was started again during the migration; nothing in Dia was changed.")
         os.makedirs(backup)
         shutil.copy2(f"{dia_ud}/Local State", f"{backup}/Local State")
-        moved_out, moved_in = [], []
+        moved_out, moved_in, nm_copied = [], [], []
         try:
             for x in existing:
                 os.rename(f"{dia_ud}/{x}", f"{backup}/{x}")
@@ -746,9 +746,10 @@ def run(a):
             nm_src, nm_dst = f"{arc_ud}/NativeMessagingHosts", f"{dia_ud}/NativeMessagingHosts"
             if os.path.isdir(nm_src):
                 os.makedirs(nm_dst, exist_ok=True)
-                for f in os.listdir(nm_src):
-                    if f.endswith(".json") and not os.path.exists(f"{nm_dst}/{f}"):
+                for f in sorted(os.listdir(nm_src)):
+                    if f.endswith(".json") and not os.path.lexists(f"{nm_dst}/{f}"):
                         shutil.copy2(f"{nm_src}/{f}", f"{nm_dst}/{f}")
+                        nm_copied.append(f)
 
             # Local State
             ls = read_json(f"{dia_ud}/Local State")
@@ -772,6 +773,11 @@ def run(a):
             say("\nSomething went wrong while switching Dia over; restoring Dia as it was...")
             for t in reversed(moved_in):
                 shutil.rmtree(t, ignore_errors=True)
+            for f in nm_copied:
+                try:
+                    os.remove(f"{dia_ud}/NativeMessagingHosts/{f}")
+                except OSError:
+                    pass
             for orig, bk in reversed(moved_out):
                 if os.path.lexists(bk) and not os.path.lexists(orig):
                     os.rename(bk, orig)
@@ -801,6 +807,15 @@ def run(a):
             warn(f"{label}: {pr_}")
     if failures:
         warn(f"{failures} encrypted values (cookies/passwords) could not be moved; those sites may need a new login.")
+    if nm_copied:
+        say("\nDesktop-app connections copied from Arc (native-messaging manifests):")
+        for f in nm_copied:
+            try:
+                prog = read_json(f"{dia_ud}/NativeMessagingHosts/{f}").get("path", "")
+            except Fail:
+                prog = ""
+            note = "" if prog and os.path.exists(prog) else "  (its program isn't installed; harmless leftover)"
+            say(f"  - {f}{note}")
     if not a.no_backup:
         say(f"\nDia's previous profiles are in: {backup}")
         say("To undo: quit Dia, delete the migrated profile folders in Dia's 'User Data', move the folders from")
