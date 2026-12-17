@@ -6,18 +6,22 @@ Moves every Arc profile into Dia on a Mac, including your extensions and their d
 
 For each Arc profile (space), the tool moves:
 
-- History, logged-in sessions (cookies), site data, autofill and saved passwords
-- Every extension at the exact version Arc runs, with its data (wallet vaults, settings, userscripts) and its on/off state
-- Arc's favorites and pinned tabs, which become bookmarks in an "Arc: <space name>" folder
+- History, logged-in sessions (cookies, including cookies extensions set), site data, autofill and saved passwords
+- Every extension at the exact version Arc runs, with its data (wallet vaults, settings, userscripts) and its on/off state. Developer mode is turned on when Arc had it on or a profile has unpacked extensions.
+- Arc's favorites (added to the top of the bookmarks bar) and pinned tabs (in an "Arc: <space name>" folder on the bookmarks bar)
 - Profile names (Arc's "Person 1" becomes its space name)
+- The connections that let 1Password and similar extensions talk to their desktop apps (native-messaging manifests)
 
-Arc's unpinned tabs and Arc-only features such as Boosts and Easels are not moved. Arc is only read, never changed.
+**Not moved:** Arc's unpinned tabs, Arc-only features such as Boosts and Easels, per-profile browser settings such as the default search engine and file-access permissions, and extensions that another app or a policy installed. Dia would remove those on launch, so the tool skips them and tells you; their data stays in the profile.
+
+Arc is only read, never changed.
 
 ## Before you start
 
 1. **Turn off Dia Sync** in Dia Settings → Sync, and let it delete the synced data. If Sync stays on, Dia's servers put your old Dia profiles and extensions back on top of the migrated ones. You'll end up with duplicate profiles and extra extensions everywhere.
 2. **Open Dia once.** Sign in and **skip** any "Import from Arc/Chrome" offer, then quit Dia (⌘Q). The tool needs a Dia that has been set up once. Dia's own import is not needed and causes duplicates.
-3. Update both browsers. Dia must run the same or a newer Chromium than Arc, and the tool checks this.
+3. **Update both browsers.** Dia must run the same or a newer Chromium than Arc, and the tool checks this.
+4. **Have Python available.** You need either [uv](https://docs.astral.sh/uv/) or Apple's command-line tools (`xcode-select --install`).
 
 ## Run
 
@@ -27,30 +31,46 @@ cd arc2dia
 ./run.sh             # does it (asks you to type "migrate" first)
 ```
 
-- The first run sets up a small private Python environment in `~/.cache/arc2dia-venv`.
-- The tool quits Arc and Dia if they're open.
-- macOS asks twice for keychain access, for "Arc Safe Storage" and "Dia Safe Storage". Click **Allow** on both. The tool needs these keys to move your logins, because each browser encrypts cookies and passwords with its own key.
-- Dia's existing profiles are moved to `~/Library/Application Support/Dia-backup-<date>`, not deleted. Use `--no-backup` to delete them instead.
+- **First run:** it sets up a small private Python environment in `~/.cache/arc2dia-venv`.
+- **Browsers:** it quits Arc and Dia, including their background processes, before it plans anything.
+- **Keychain prompts:** macOS asks twice, for "Arc Safe Storage" and "Dia Safe Storage". Click **Allow** on both.
+  - Each browser encrypts your logins with its own key, and the tool needs both keys to move them.
+  - Before changing anything, it checks both keys, and it checks its signing against Dia's own signatures. If either check fails, it stops with nothing changed.
+- **Build, then switch:** everything is built in a staging folder first. Dia is only switched over at the very end. If anything fails or you press Ctrl-C at that point, Dia is restored automatically.
+- **Your old Dia profiles** are moved to `~/Library/Application Support/Dia-backup-<date>`. `--no-backup` deletes them instead, but only after a successful run.
+- **Running it again** on a Dia that arc2dia already migrated replaces everything you've done in Dia since. It asks you to type `replace` to confirm.
 
 After the run, open Dia, check a profile or two, and unlock a wallet extension. When you're happy, you can turn Dia Sync back on, and it will upload only the clean set.
+
+### Undo
+
+1. Quit Dia.
+2. In `~/Library/Application Support/Dia/User Data`, delete the migrated `Default` and `Profile N` folders.
+3. Move the folders from `Dia-backup-<date>` back into that `User Data` folder.
+4. Copy the backup's `Local State` over Dia's. If the backup has `StorableProfileContainers.json`, move it back into `~/Library/Application Support/Dia`.
 
 ## How it works
 
 Like Arc, Dia is built on Chromium, so profile folders are compatible. Two things differ, and the tool handles both:
 
 - **Encryption key.** Cookies and passwords are encrypted with the browser's keychain key (AES-128-CBC, key from PBKDF2). The tool decrypts them with Arc's key and re-encrypts them with Dia's.
-- **Extension signatures.** Chromium signs each extension's settings so that tampering is detected. A copied entry gets silently dropped. Dia checks two signatures per extension:
+- **Extension signatures.** Chromium signs each extension's settings so that tampering is detected, and silently drops an entry whose signature is wrong. Dia checks two signatures per extension:
   - an HMAC-SHA256 over this Mac's hardware UUID, the setting's name and its JSON, with an empty key
   - Dia's keychain key encrypting SHA-256 over the setting's name and its JSON
 
-  In both, empty objects and lists are removed first, including inside lists. The tool re-signs Arc's own entries this way. Because it keeps Arc's exact extension version, each extension's background worker stays consistent with its stored data. That avoids "white screen" popups.
+  The tool re-signs Arc's own entries this way. Before it changes anything, it proves the scheme by re-deriving Dia's own existing signatures. It refuses to sign values whose exact Chromium encoding it can't guarantee: decimal numbers and unusual control characters. Instead it skips that extension and tells you.
+
+Because the tool keeps Arc's exact extension versions, each extension's background worker stays consistent with its stored data.
 
 ## Troubleshooting
 
-- **A wallet opens a blank or white side panel (seen with OKX Wallet).** Dia's side panel can show some extensions blank. The extension itself works. Open `chrome-extension://<extension-id>/popup.html` in a tab in that profile (the ID is shown in `chrome://extensions`). Unlock it, then in the extension's own settings switch its display mode from sidebar/side panel to popup.
+- **A wallet opens a blank or white side panel (seen with OKX Wallet).** Dia's side panel can show some extensions blank, even though the extension itself works.
+  1. Open `chrome-extension://<extension-id>/popup.html` in a tab in that profile. The ID is shown in `chrome://extensions`.
+  2. Unlock the extension.
+  3. In its own settings, switch the display mode from sidebar or side panel to popup.
 - **An extension shows a blank or white popup.** Try toggling it off and on in `chrome://extensions`. Don't remove it: removing an extension deletes its data, including wallet vaults. If the problem stays, keep Arc and ask for help.
 - **Duplicate profiles appear, or extensions you didn't have.** Dia Sync was still on. Turn it off, deleting the synced data, then run the tool again.
-- **"Dia hasn't been set up yet".** Do step 2 above.
-- **An extension you need is missing.** Install it again from the Chrome Web Store in that profile. If Arc had it, its data is already there and reattaches.
+- **"Dia hasn't been set up yet".** Do step 2 under "Before you start".
+- **The tool skipped an extension.** Its data is still in the profile. Installing it from the Chrome Web Store (same extension) usually picks the data up again. Never remove an extension you want to keep, because removing it deletes its data.
 
-No warranty: built and tested against Arc and Dia on Chromium 159 (December 2026). Run `--dry-run` first, and keep Arc installed until you've checked Dia.
+No warranty: this is tested against Arc and Dia on Chromium 159 (December 2026), using a sandbox copy of Dia's data plus the checks above. Run `--dry-run` first, and keep Arc installed until you've checked Dia.
