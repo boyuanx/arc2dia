@@ -11,7 +11,13 @@ if [[ "${1:-}" == --release ]]; then
 elif [[ "${1:-}" == --build ]]; then
   CACHE="$HERE/build"
 fi
+mkdir -p "$CACHE"
+BUILD="$(mktemp -d "$CACHE/.build.XXXXXX")"
+trap 'rm -rf "$BUILD"' EXIT
 APP="$CACHE/Arc to Dia.app"
+if [[ "${1:-}" == --build || "${1:-}" == --release ]]; then
+  APP="$BUILD/Arc to Dia.app"
+fi
 BINARY="$APP/Contents/MacOS/Arc2Dia"
 ICON="$APP/Contents/Resources/AppIcon.icns"
 
@@ -22,9 +28,6 @@ if [[ ! -x "$BINARY" || ! -f "$APP/Contents/Info.plist" || ! -f "$ICON" || "$HER
   fi
 
   echo "Building the Arc to Dia assistant…"
-  mkdir -p "$CACHE"
-  BUILD="$(mktemp -d "$CACHE/.build.XXXXXX")"
-  trap 'rm -rf "$BUILD"' EXIT
   compile_ui() {
     /usr/bin/swiftc -target "$1-apple-macosx13.0" -O -parse-as-library -module-cache-path "$BUILD/modules" "$HERE/UI.swift" -o "$2"
   }
@@ -56,9 +59,9 @@ if [[ ! -x "$BINARY" || ! -f "$APP/Contents/Info.plist" || ! -f "$ICON" || "$HER
   <key>CFBundleIdentifier</key>
   <string>$BUNDLE_ID</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>0.2.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>CFBundleName</key>
   <string>Arc to Dia</string>
   <key>CFBundlePackageType</key>
@@ -76,9 +79,36 @@ PLIST
 fi
 
 if [[ "${1:-}" == --build || "${1:-}" == --release ]]; then
-  cp "$HERE/run.sh" "$HERE/arc2dia.py" "$APP/Contents/Resources/"
+  RES="$APP/Contents/Resources"
+  "$HERE/bundle-python.sh" "$HERE/build/python" "$RES/runtime"
+  cp "$HERE/run-bundled.sh" "$RES/run.sh"
+  cp "$HERE/arc2dia.py" "$RES/"
+  "$RES/run.sh" --help >/dev/null
   /usr/bin/codesign --force --sign - "$APP"
-  echo "$APP"
+  /usr/bin/codesign --verify --strict --all-architectures "$APP"
+  DEST="$CACHE/Arc to Dia.app"
+  # Serialize publication and keep the previous build outside the cleanup trap.
+  /usr/bin/python3 - "$APP" "$DEST" <<'PYTHON'
+import fcntl, shutil, sys, tempfile
+from pathlib import Path
+
+app, dest = map(Path, sys.argv[1:])
+with (dest.parent / ".publish.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if dest.exists():
+        previous = Path(tempfile.mkdtemp(prefix=".previous.", dir=dest.parent))
+        dest.rename(previous / dest.name)
+        try:
+            app.rename(dest)
+        except BaseException:
+            if not dest.exists():
+                (previous / dest.name).rename(dest)
+            raise
+        shutil.rmtree(previous)
+    else:
+        app.rename(dest)
+PYTHON
+  echo "$DEST"
 else
   /usr/bin/open "$APP" --args "$HERE" "$PATH"
 fi

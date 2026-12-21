@@ -472,19 +472,15 @@ private struct ArcToDia {
     @MainActor
     static func main() {
         let arguments = CommandLine.arguments
-        let folder: URL
-        if arguments.count > 1 {
-            folder = URL(fileURLWithPath: arguments[1], isDirectory: true)
-        } else if let resources = Bundle.main.resourceURL,
-                  FileManager.default.isExecutableFile(atPath: resources.appendingPathComponent("run.sh").path) {
-            folder = resources
+        let migration: Migration
+        if let resources = Bundle.main.resourceURL,
+           FileManager.default.fileExists(atPath: resources.appendingPathComponent("arc2dia.py").path) {
+            migration = Migration(folder: resources, path: nil)
         } else {
-            folder = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+            let folder = arguments.count > 1 ? arguments[1] : FileManager.default.currentDirectoryPath
+            migration = Migration(folder: URL(fileURLWithPath: folder, isDirectory: true),
+                                  path: arguments.count > 2 ? arguments[2] : nil)
         }
-        let migration = Migration(
-            folder: folder,
-            path: arguments.count > 2 ? arguments[2] : nil
-        )
         // A subprocess may exit after showing its plan, leaving no reader on stdin.
         signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
