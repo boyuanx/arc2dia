@@ -23,11 +23,24 @@ Arc is only read, never changed.
 3. **Update both browsers.** Dia must run the same or a newer Chromium than Arc, and the tool checks this.
 4. **Have Python available.** You need either [uv](https://docs.astral.sh/uv/) or Apple's command-line tools (`xcode-select --install`).
 
-## Run
+## Use the macOS assistant
+
+On macOS 13 or later, [download the latest release](https://github.com/boyuanx/arc2dia/releases/latest), unzip it, and open **Arc to Dia.app**. The app supports Apple silicon and Intel. It is ad hoc signed and has not been notarized by Apple, so macOS may block it. The first preview or migration needs an internet connection to install the Python dependency.
+
+To run from source, double-click **Arc2Dia.command** in Finder. The first launch builds the window using Apple’s Command Line Tools (`xcode-select --install`). The assistant uses the icons of the browsers installed on your Mac.
+
+1. Choose **Preview** to inspect the profiles without quitting either browser.
+2. Confirm that you turned off Dia Sync. **Prepare Migration** quits both browsers and refreshes the plan.
+3. Review the profiles that will move into the backup. Choose **Migrate Profiles** or **Replace Dia Profiles** to proceed. You can still cancel at this point.
+4. Allow both Keychain prompts. Keep both browsers closed until the report appears. Use **Open Backup in Finder** to locate the previous profiles.
+
+The assistant always keeps the backup. To build a local Finder app with a copy of the current scripts, run `./Arc2Dia.command --build` and open `build/Arc to Dia.app`. Rebuild after changing the scripts. This local build still uses the Python setup below.
+
+## Command line
 
 ```bash
 cd arc2dia
-./run.sh --dry-run   # shows exactly what will happen, changes nothing
+./run.sh --dry-run   # previews profiles and extensions without quitting the browsers
 ./run.sh             # does it (asks you to type "migrate" first)
 ```
 
@@ -35,10 +48,10 @@ cd arc2dia
 - **Browsers:** it quits Arc and Dia, including their background processes, before it plans anything.
 - **Keychain prompts:** macOS asks twice, for "Arc Safe Storage" and "Dia Safe Storage". Click **Allow** on both.
   - Each browser encrypts your logins with its own key, and the tool needs both keys to move them.
-  - Before changing anything, it checks both keys, and it checks its signing against Dia's own signatures. If either check fails, it stops with nothing changed.
-- **Build, then switch:** everything is built in a staging folder first. Dia is only switched over at the very end. If anything fails or you press Ctrl-C at that point, Dia is restored automatically.
+  - It checks Dia’s signatures and converts encrypted values in temporary copies, including saved passwords in profiles without cookies. A database conversion error stops the migration before any profiles are replaced. With no encrypted values there is no Arc key check.
+- **Build, then switch:** everything is built in a staging folder first. Dia is only switched over at the very end. If a rename fails or you press Ctrl-C during the switch, the tool reverses completed moves. If recovery fails, keep Dia closed and check the reported backup path. A power loss or force kill can interrupt recovery.
 - **Your old Dia profiles** are moved to `~/Library/Application Support/Dia-backup-<date>`. `--no-backup` deletes them instead, but only after a successful run.
-- **Running it again** on a Dia that arc2dia already migrated replaces everything you've done in Dia since. It asks you to type `replace` to confirm.
+- **Running it again** on a Dia that arc2dia already migrated replaces everything you've done in Dia since. The CLI asks you to type `replace` to confirm.
 
 After the run, open Dia, check a profile or two, and unlock a wallet extension. When you're happy, you can turn Dia Sync back on, and it will upload only the clean set.
 
@@ -74,3 +87,7 @@ Because the tool keeps Arc's exact extension versions, each extension's backgrou
 - **The tool skipped an extension.** Its data is still in the profile. Installing it from the Chrome Web Store (same extension) usually picks the data up again. Never remove an extension you want to keep, because removing it deletes its data.
 
 No warranty: this is tested against Arc and Dia on Chromium 159 (December 2026), using a sandbox copy of Dia's data plus the checks above. Run `--dry-run` first, and keep Arc installed until you've checked Dia.
+
+## Local checks
+
+Run `~/.cache/arc2dia-venv/bin/python -B -m unittest -v` after the first setup. The tests use temporary profiles and synthetic keys on macOS. They never quit the browsers or read Keychain entries.

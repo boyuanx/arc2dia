@@ -17,7 +17,9 @@ Safety model:
 
 Run ./run.sh (it sets up the one dependency). See README.md.
 """
-import argparse, base64, datetime, hashlib, hmac, json, os, re, shutil, sqlite3, subprocess, sys, time, uuid
+from contextlib import closing
+from pathlib import Path
+import argparse, base64, datetime, fcntl, hashlib, hmac, json, os, re, shutil, signal, sqlite3, subprocess, sys, time, uuid
 
 try:
     from cryptography.hazmat.primitives import padding
@@ -118,41 +120,33 @@ def aes_enc(key, data):
 
 
 def reencrypt_db(path, src_key, dst_key):
-    """Re-encrypt every v10 blob in a Chromium SQLite DB. Returns (ok, failed, problems)."""
-    ok = bad = 0
-    problems = []
+    """Convert one staged database atomically. Never install a partially converted profile."""
+    count = 0
     try:
-        con = sqlite3.connect(path)
-        for (t,) in con.execute("select name from sqlite_master where type='table'").fetchall():
-            cols = [r[1] for r in con.execute(f'pragma table_info("{t}")')]
-            for col in cols:
-                try:
-                    rows = con.execute(f'select rowid, "{col}" from "{t}" where typeof("{col}")=\'blob\' '
-                                       f'and substr("{col}",1,3)=x\'763130\'').fetchall()
-                except sqlite3.OperationalError as e:
-                    # e.g. WITHOUT ROWID table: only a problem if it actually holds encrypted values
-                    try:
-                        n = con.execute(f'select count(*) from "{t}" where typeof("{col}")=\'blob\' '
-                                        f'and substr("{col}",1,3)=x\'763130\'').fetchone()[0]
-                    except sqlite3.OperationalError:
-                        n = 0
-                    if n:
-                        bad += n
-                        problems.append(f"{t}.{col}: {n} values not re-encrypted ({e})")
-                    continue
-                for rid, v in rows:
-                    try:
-                        con.execute(f'update "{t}" set "{col}"=? where rowid=?',
-                                    (aes_enc(dst_key, aes_dec(src_key, v)), rid))
-                        ok += 1
-                    except Exception:
-                        bad += 1
-        con.commit()
-        con.close()
+        with closing(sqlite3.connect(path)) as con, con:
+            tables = con.execute("select name from sqlite_master where type='table'").fetchall()
+            for (name,) in tables:
+                table = '"' + name.replace('"', '""') + '"'
+                for column in con.execute(f'pragma table_info({table})').fetchall():
+                    col = '"' + column[1].replace('"', '""') + '"'
+                    where = f"typeof({col})='blob' and substr({col},1,3)=x'763130'"
+                    # Some tables have no rowid. Only require one when there is data to convert.
+                    if not con.execute(f'select 1 from {table} where {where} limit 1').fetchone():
+                        continue
+                    rows = con.execute(f'select rowid, {col} from {table} where {where}').fetchall()
+                    for rid, value in rows:
+                        try:
+                            converted = aes_enc(dst_key, aes_dec(src_key, value))
+                        except ValueError:
+                            die(f"Arc could not decrypt a value in {path} ({name}.{column[1]}). "
+                                "Check Arc Safe Storage and the source database. Dia was not changed.")
+                        result = con.execute(f'update {table} set {col}=? where rowid=?', (converted, rid))
+                        if result.rowcount != 1:
+                            die(f"Could not update a unique row in {path}. Dia was not changed.")
+                        count += 1
     except sqlite3.Error as e:
-        problems.append(f"{os.path.basename(path)}: {e}")
-        bad += 1
-    return ok, bad, problems
+        die(f"Could not convert {path}: {e}. Dia was not changed.")
+    return count
 
 
 # ------------------------------------------------- Chromium pref signing
@@ -310,74 +304,105 @@ def chrome_time():
     return str(int((time.time() + 11644473600) * 1_000_000))
 
 
-_ids = [100]
-
-
-def _nid():
-    _ids[0] += 1
-    return str(_ids[0])
-
-
 def arc_sidebar_bookmarks(arc_root):
     """{arc_profile_dir: [bookmark nodes]} from Arc favorites + pinned tabs. Best effort."""
-    f = f"{arc_root}/StorableSidebar.json"
-    try:
-        d = read_json(f, missing={})
-        conts = [c for c in d.get("sidebar", {}).get("containers", []) if isinstance(c, dict) and "spaces" in c]
-        if not conts:
-            return {}
-        cont = conts[0]
-        it = cont.get("items", [])
-        items = {it[i]: it[i + 1] for i in range(0, len(it) - 1, 2) if isinstance(it[i], str) and isinstance(it[i + 1], dict)}
+    def obj(value):
+        return value if isinstance(value, dict) else {}
 
-        def pid_of(prof):
-            if not isinstance(prof, dict):
-                return None
-            return "Default" if "default" in prof else prof.get("custom", {}).get("_0", {}).get("directoryBasename")
+    def array(value):
+        return value if isinstance(value, list) else []
 
-        def node(iid, depth=0):
-            x = items.get(iid)
-            if not x or depth > 50:
+    def pairs(value):
+        values = array(value)
+        return zip(values[::2], values[1::2])
+
+    def label(value):
+        return value if isinstance(value, str) else ""
+
+    def pid_of(profile):
+        profile = obj(profile)
+        custom = obj(obj(profile.get("custom")).get("_0"))
+        return "Default" if "default" in profile else label(custom.get("directoryBasename"))
+
+    def folder(name, kids):
+        return {"type": "folder", "name": name, "children": kids, "date_added": chrome_time(),
+                "date_modified": "0", "guid": str(uuid.uuid4())}
+
+    def children(items, root_id, seen):
+        active = {root_id} if isinstance(root_id, str) else set()
+
+        def node(item_id, depth):
+            if not isinstance(item_id, str) or item_id in active or depth > 50:
                 return None
-            data, title = x.get("data") or {}, x.get("title")
+            item = items.get(item_id)
+            if not item:
+                return None
+            data = obj(item.get("data"))
+            title = label(item.get("title"))
+            existing = seen.get(item_id)
             if "tab" in data:
-                url = (data.get("tab") or {}).get("savedURL")
-                if not url:
+                tab = obj(data["tab"])
+                url = label(tab.get("savedURL"))
+                if not url or existing:
                     return None
-                return {"type": "url", "name": title or data["tab"].get("savedTitle") or url, "url": url,
-                        "date_added": chrome_time(), "guid": str(uuid.uuid4()), "id": _nid()}
-            kids = [n for n in (node(c, depth + 1) for c in x.get("childrenIds") or []) if n]
+                result = {"type": "url", "name": title or label(tab.get("savedTitle")) or url, "url": url,
+                          "date_added": chrome_time(), "guid": str(uuid.uuid4())}
+                seen[item_id] = result
+                return result
+            if existing and existing["type"] != "folder":
+                return None
+            active.add(item_id)
+            kids = [n for c in array(item.get("childrenIds")) if (n := node(c, depth + 1))]
+            active.remove(item_id)
             if not kids:
                 return None
-            return {"type": "folder", "name": title or "Folder", "children": kids, "date_added": chrome_time(),
-                    "date_modified": "0", "guid": str(uuid.uuid4()), "id": _nid()}
+            if existing:
+                existing["children"].extend(kids)
+                return None
+            result = folder(title or "Folder", kids)
+            seen[item_id] = result
+            return result
 
-        def children(cid):
-            x = items.get(cid)
-            return [n for n in (node(c) for c in x.get("childrenIds") or []) if n] if x else []
+        root = items.get(root_id, {}) if isinstance(root_id, str) else {}
+        return [n for c in array(root.get("childrenIds")) if (n := node(c, 0))]
 
-        out = {}
-        ta = cont.get("topAppsContainerIDs", [])
-        for i in range(0, len(ta) - 1, 2):
-            pid = pid_of(ta[i])
+    d = obj(read_json(f"{arc_root}/StorableSidebar.json", missing={}))
+    containers = []
+    for cont in array(obj(d.get("sidebar")).get("containers")):
+        if isinstance(cont, dict):
+            items = {key: item for key, item in pairs(cont.get("items"))
+                     if isinstance(key, str) and isinstance(item, dict)}
+            containers.append((cont, items))
+
+    out, seen_by_profile = {}, {}
+    for cont, items in containers:
+        for profile, root_id in pairs(cont.get("topAppsContainerIDs")):
+            pid = pid_of(profile)
             if pid:
-                out.setdefault(pid, []).extend(children(ta[i + 1]))
-        sp = cont.get("spaces", [])
-        for s in (sp[i] for i in range(1, len(sp), 2) if isinstance(sp[i], dict)):
-            pid = pid_of(s.get("profile"))
-            cids = s.get("containerIDs") or []
-            pinned = next((cids[i + 1] for i in range(len(cids) - 1) if cids[i] == "pinned"), None)
-            kids = children(pinned)
-            if pid and kids:
-                out.setdefault(pid, []).append({"type": "folder", "name": f"Arc: {s.get('title') or 'Space'}",
-                                                "children": kids, "date_added": chrome_time(), "date_modified": "0",
-                                                "guid": str(uuid.uuid4()), "id": _nid()})
-        return out
-    except Fail:
-        raise
-    except Exception as e:
-        warn(f"could not read Arc's pinned tabs/favorites ({e}); bookmarks from the Arc sidebar are skipped.")
-        return {}
+                kids = children(items, root_id, seen_by_profile.setdefault(pid, {}))
+                if kids:
+                    out.setdefault(pid, []).extend(kids)
+
+    space_folders = {}
+    for cont, items in containers:
+        for space_id, space in pairs(cont.get("spaces")):
+            if not isinstance(space_id, str) or not isinstance(space, dict):
+                continue
+            pid = pid_of(space.get("profile"))
+            if not pid:
+                continue
+            modern = [value for key, value in pairs(space.get("newContainerIDs")) if key == {"pinned": {}}]
+            legacy = [value for key, value in pairs(space.get("containerIDs")) if key == "pinned"]
+            pinned = next((value for value in modern + legacy
+                           if isinstance(value, str) and array(items.get(value, {}).get("childrenIds"))), None)
+            kids = children(items, pinned, seen_by_profile.setdefault(pid, {}))
+            if kids:
+                key = (pid, space_id)
+                if key not in space_folders:
+                    space_folders[key] = folder(f"Arc: {label(space.get('title')) or 'Space'}", [])
+                    out.setdefault(pid, []).append(space_folders[key])
+                space_folders[key]["children"].extend(kids)
+    return out
 
 
 def add_bookmarks(pdir, nodes):
@@ -394,7 +419,24 @@ def add_bookmarks(pdir, nodes):
                        "other": root("Other bookmarks", "82b081ec-3dd3-529c-8475-ab6c344590dd", "2"),
                        "synced": root("Mobile bookmarks", "4cf2e351-0e85-532b-bb37-df045d8f8d0f", "3")},
              "version": 1}
-    b["roots"]["bookmark_bar"].setdefault("children", []).extend(nodes)
+    def descendants(entries):
+        for entry in entries:
+            yield entry
+            yield from descendants(entry.get("children", []))
+
+    existing_ids = (str(n.get("id", "")) for n in descendants(b["roots"].values()))
+    highest_id = max((int(i) for i in existing_ids if re.fullmatch(r"[0-9]+", i)), default=0)
+    # Copy the imported nodes so they can be reused for another profile.
+    def copy_with_id(node):
+        nonlocal highest_id
+        highest_id += 1
+        result = dict(node, id=str(highest_id))
+        if "children" in node:
+            result["children"] = [copy_with_id(c) for c in node["children"]]
+        return result
+
+    bar = b["roots"]["bookmark_bar"].setdefault("children", [])
+    bar[:0] = [copy_with_id(n) for n in nodes]
     write_json(f, b, indent=3)
 
     def count(n):
@@ -405,7 +447,10 @@ def add_bookmarks(pdir, nodes):
 # --------------------------------------------------------- processes
 def app_running(app):
     """Main app or any of its helper processes (network/storage services hold the databases)."""
-    return subprocess.run(["pgrep", "-f", f"/{app}.app/Contents/"], capture_output=True).returncode == 0
+    result = subprocess.run(["pgrep", "-f", rf"/{app}\.app/Contents/"], capture_output=True)
+    if result.returncode not in (0, 1):
+        die(f"Could not check whether {app} is running (pgrep exited {result.returncode}).")
+    return result.returncode == 0
 
 
 def quit_app(app, wait=60):
@@ -527,13 +572,7 @@ def build_profile(src, d, staging, base_sp, signer, arc_key, dia_key, bookmarks,
         for root, _, files in os.walk(ext_storage):
             if "Cookies" in files:
                 dbs.append(os.path.join(root, "Cookies"))
-    s_ok = s_bad = 0
-    problems = []
-    for db in dbs:
-        o, b, pr = reencrypt_db(db, arc_key, dia_key)
-        s_ok += o
-        s_bad += b
-        problems += [f"{os.path.relpath(db, d)}: {x}" for x in pr]
+    s_ok = sum(reencrypt_db(db, arc_key, dia_key) for db in dbs)
 
     bm = add_bookmarks(d, bookmarks)
 
@@ -567,11 +606,61 @@ def build_profile(src, d, staging, base_sp, signer, arc_key, dia_key, bookmarks,
     pr = read_json(f"{d}/Preferences", missing={})
     pr.get("extensions", {}).pop("settings", None)  # entries live (signed) in Secure Preferences
     write_json(f"{d}/Preferences", pr)
-    return {"secrets": s_ok, "secret_failures": s_bad, "problems": problems, "bookmarks": bm,
+    return {"secrets": s_ok, "bookmarks": bm,
             "extensions": len(kept), "skipped": skipped}
 
 
+def switch_profiles(moves, backup):
+    """Journal intent before each rename. A signal can arrive just after the syscall."""
+    attempted = []
+    handlers = {}
+    rolling_back = False
+
+    def interrupt(signum, frame):
+        if not rolling_back:
+            raise KeyboardInterrupt
+
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            handlers[sig] = signal.signal(sig, interrupt)
+        for src, dst in moves:
+            if os.path.lexists(dst):
+                die(f"Refusing to overwrite {dst}")
+            attempted.append((src, dst))
+            os.rename(src, dst)
+    except BaseException:
+        rolling_back = True
+        errors = []
+        for src, dst in reversed(attempted):
+            try:
+                if not os.path.lexists(src):
+                    os.rename(dst, src)
+                elif os.path.lexists(dst):
+                    errors.append(f"Both {src} and {dst} exist")
+            except OSError as e:
+                errors.append(str(e))
+        if errors:
+            die(f"Rollback incomplete. Keep Dia closed. Recover from {backup}. " + " / ".join(errors))
+        os.rmdir(backup)
+        say("Dia restored. Arc was not changed.")
+        raise
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
+def display_name(value):
+    # Keep browser-supplied text on one line in the assistant's confirmation protocol.
+    return " ".join(str(value).splitlines())
+
+
 # --------------------------------------------------------------- main
+def overlaps(left, right):
+    left, right = Path(left).resolve(), Path(right).resolve()
+    return (left.samefile(right) or any(parent.samefile(left) for parent in right.parents)
+            or any(parent.samefile(right) for parent in left.parents))
+
+
 def run(a):
     arc_root, dia_root = os.path.abspath(a.arc_dir), os.path.abspath(a.dia_dir)
     arc_ud, dia_ud = f"{arc_root}/User Data", f"{dia_root}/User Data"
@@ -583,15 +672,23 @@ def run(a):
         die(f"no Arc data found at {arc_ud}")
     if not os.path.exists(f"{dia_ud}/Local State") or not os.path.exists(f"{dia_ud}/Default/Secure Preferences"):
         die("Dia hasn't been set up yet. Open Dia once, sign in, SKIP any import offer, then quit Dia and run this again.")
-    if os.path.realpath(arc_ud) == os.path.realpath(dia_ud) or under(dia_ud, arc_ud) or under(arc_ud, dia_ud):
+    # Compare filesystem identities, including ancestors on case-insensitive volumes.
+    if overlaps(arc_ud, dia_ud):
         die("Arc and Dia data folders overlap; refusing.")
-    av, dv = chromium_version(arc_ud), chromium_version(dia_ud)
-    if av and dv:
-        if av[0] > dv[0]:
-            die(f"Arc runs Chromium {av[0]} but Dia runs {dv[0]}. Update Dia first (Dia > Check for Updates).")
-    else:
-        warn("couldn't read the Chromium versions of Arc/Dia; make sure Dia is at least as new as Arc.")
+    if a.dry_run:
+        return migrate(a, arc_root, dia_root, arc_ud, dia_ud)
+    fd = os.open(dia_ud, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die("Another migration is already using this Dia folder.")
+        return migrate(a, arc_root, dia_root, arc_ud, dia_ud)
+    finally:
+        os.close(fd)
 
+
+def migrate(a, arc_root, dia_root, arc_ud, dia_ud):
     # ---- quit browsers first so the plan reflects what will actually be copied
     if a.test_no_quit:
         warn("test mode: not quitting or checking browsers")
@@ -606,11 +703,22 @@ def run(a):
             if app_running(app):
                 warn(f"{app} is running; the real run will quit it first.")
 
+    av, dv = chromium_version(arc_ud), chromium_version(dia_ud)
+    if not av or not dv:
+        die("Could not verify Chromium versions. Open and quit both browsers, then try again.")
+    if av > dv:
+        die(f"Arc runs Chromium {'.'.join(map(str, av))} but Dia runs {'.'.join(map(str, dv))}. "
+            "Update Dia first (Dia > Check for Updates).")
+
     # ---- plan
     arc_ic = read_json(f"{arc_ud}/Local State").get("profile", {}).get("info_cache", {})
     profiles = arc_profiles(arc_ud)
     if not profiles:
         die("no Arc profiles found")
+    for p in profiles:
+        source = f"{arc_ud}/{p}"
+        if os.path.islink(source) and overlaps(source, dia_ud):
+            die(f"Arc profile {p} overlaps Dia's data folder. Refusing to replace it.")
     dia_ls = read_json(f"{dia_ud}/Local State")
     dia_ic = dia_ls.get("profile", {}).get("info_cache", {})
     deleted = set(dia_ls.get("profiles", {}).get("profile_basenames_deleted", []))
@@ -619,11 +727,8 @@ def run(a):
 
     # Dia needs a Default profile; others keep Arc's folder names unless Dia has that name queued for deletion.
     dest, used, n = {}, set(), 1
-    order = profiles if "Default" in profiles else profiles  # first profile becomes Default if Arc has none
-    for i, p in enumerate(order):
-        if i == 0 and "Default" not in profiles:
-            name = "Default"
-        elif p == "Default":
+    for i, p in enumerate(profiles):
+        if i == 0:
             name = "Default"
         else:
             name = p
@@ -641,17 +746,17 @@ def run(a):
         labels[p] = arc_profile_label(arc_root, arc_ic, p)
         exts = user_extensions(f"{arc_ud}/{p}")
         names = sorted(ext_label(f"{arc_ud}/{p}", e) for e in exts.values())
-        say(f"  {labels[p]:28} {p:10} -> Dia '{dest[p]}'   extensions: {', '.join(names) or 'none'}")
+        say(f"  {display_name(labels[p]):28} {p:10} -> Dia '{dest[p]}'   extensions: {', '.join(map(display_name, names)) or 'none'}")
     action = "DELETED after a successful run" if a.no_backup else "moved to a backup folder"
     say(f"\n  These Dia profiles will be {action}:")
     for x in existing:
-        say(f"    - {(dia_ic.get(x) or {}).get('name') or '?'} ({x})")
+        say(f"    - {display_name((dia_ic.get(x) or {}).get('name') or '?')} ({x})")
     if not existing:
         say("    (none)")
     say("  Arc itself is only read, never changed.")
     prior = dia_ls.get(STATE_KEY)
     if prior:
-        say(f"\n  NOTE: this Dia was already migrated by arc2dia on {prior.get('migrated_at', '?')}.")
+        say(f"\n  NOTE: this Dia was already migrated by arc2dia on {display_name(prior.get('migrated_at', '?'))}.")
         say("  Running again REPLACES everything you've done in Dia since then (it goes to the backup).")
     say("\n  BEFORE YOU CONTINUE: Dia Sync must be OFF (Dia Settings > Sync). If it is on, Dia's servers")
     say("  push your old Dia profiles and extensions back on top of the migrated ones.")
@@ -659,9 +764,24 @@ def run(a):
         say("\nDry run: nothing changed.")
         return 0
     word = "replace" if prior else "migrate"
-    if not a.yes and input(f"\nType '{word}' to continue: ").strip().lower() != word:
+    if getattr(a, "gui", False):
+        say(f"ARC2DIA_CONFIRM {word}")
+        answer = sys.stdin.readline()
+    else:
+        answer = word if a.yes else input(f"\nType '{word}' to continue: ")
+    if answer.strip().lower() != word:
         die("cancelled; nothing changed.")
 
+    def check_plan():
+        if not a.test_no_quit:
+            for app in ("Arc", "Dia"):
+                if app_running(app):
+                    die(f"{app} was started again. Close it and review a new migration plan.")
+        if (read_json(f"{dia_ud}/Local State") != dia_ls or
+                read_json(f"{arc_ud}/Local State").get("profile", {}).get("info_cache", {}) != arc_ic):
+            die("The browser profiles changed. Review a new migration plan.")
+
+    check_plan()
     # ---- validation (nothing has been changed yet)
     say("\nReading keychain keys (click 'Allow' on both macOS prompts)...")
     arc_key = storage_key(keychain_password("Arc Safe Storage", "Arc"))
@@ -669,28 +789,7 @@ def run(a):
     signer = Signer(dia_key)
     n_sig = self_check(signer, dia_ud, existing)
     say(f"  Signing scheme verified against {n_sig} of Dia's own signatures.")
-    sample = 0
-    for p in profiles:
-        c = f"{arc_ud}/{p}/Cookies"
-        if not os.path.exists(c):
-            continue
-        con = sqlite3.connect(f"file:{c}?mode=ro&immutable=1", uri=True)
-        blobs = [r[0] for r in con.execute("select encrypted_value from cookies where substr(encrypted_value,1,3)=x'763130' limit 20")]
-        con.close()
-        if blobs:
-            good = 0
-            for b in blobs:
-                try:
-                    aes_dec(arc_key, b)
-                    good += 1
-                except Exception:
-                    pass
-            if not good:
-                die("Arc's keychain key doesn't decrypt Arc's cookies; nothing was changed.")
-            sample += good
-            break
-    if sample:
-        say("  Arc's keychain key verified.")
+    # Validate the Arc key on every encrypted value in staging, including password-only profiles.
     base_sp = read_json(f"{dia_ud}/Default/Secure Preferences")
     bset = base_sp.setdefault("extensions", {}).setdefault("settings", {})
     for eid in [e for e, v in bset.items() if (v or {}).get("location") not in COMPONENT_LOCATIONS]:
@@ -705,7 +804,7 @@ def run(a):
         k += 1
         staging = f"{dia_ud}/.arc2dia-staging-{stamp}-{k}"
         backup = f"{dia_root}-backup-{stamp}-{k}"
-    os.makedirs(staging)
+    os.mkdir(staging, mode=0o700)
     report = []
     try:
         # ---- build everything in staging (Dia untouched)
@@ -713,116 +812,95 @@ def run(a):
             src = os.path.realpath(f"{arc_ud}/{p}")
             if os.path.islink(f"{arc_ud}/{p}"):
                 warn(f"{p} is a symlink; copying from its target {src} (read-only).")
-            say(f"\nPreparing {labels[p]} ...")
+            say(f"\nPreparing {display_name(labels[p])} ...")
             arc_sp = read_json(f"{src}/Secure Preferences", missing={})
             arc_dev = bool(arc_sp.get("extensions", {}).get("ui", {}).get("developer_mode"))
             r = build_profile(src, f"{staging}/{dest[p]}", staging, base_sp, signer, arc_key, dia_key,
                               bookmarks.get(p, []), arc_dev)
             report.append((labels[p], dest[p], r))
 
-        # ---- swap into Dia (rolled back on any failure)
-        for app in () if a.test_no_quit else ("Arc", "Dia"):
-            if app_running(app):
-                die(f"{app} was started again during the migration; nothing in Dia was changed.")
-        os.makedirs(backup)
-        shutil.copy2(f"{dia_ud}/Local State", f"{backup}/Local State")
-        moved_out, moved_in, nm_copied = [], [], []
-        try:
-            for x in existing:
-                os.rename(f"{dia_ud}/{x}", f"{backup}/{x}")
-                moved_out.append((f"{dia_ud}/{x}", f"{backup}/{x}"))
-            spc = f"{dia_root}/StorableProfileContainers.json"
-            if os.path.exists(spc):
-                os.rename(spc, f"{backup}/StorableProfileContainers.json")
-                moved_out.append((spc, f"{backup}/StorableProfileContainers.json"))
-            for p in profiles:
-                target = f"{dia_ud}/{dest[p]}"
-                if os.path.lexists(target):
-                    die(f"{target} still exists after moving Dia's profiles aside")
-                os.rename(f"{staging}/{dest[p]}", target)
-                moved_in.append(target)
+        # Local State
+        ls = read_json(f"{dia_ud}/Local State")
+        info = {}
+        for p in profiles:
+            e = dict(arc_ic.get(p) or {})
+            e.update({"name": labels[p], "is_using_default_name": False, "is_ephemeral": False,
+                      "force_signin_profile_locked": False})
+            info[dest[p]] = e
+        pr = ls.setdefault("profile", {})
+        pr["info_cache"] = info
+        pr["profiles_order"] = [dest[p] for p in profiles]
+        pr["last_used"] = "Default"
+        pr["last_active_profiles"] = ["Default"]
+        nums = [profile_num(x) for x in info if profile_num(x) is not None]
+        pr["profiles_created"] = max([pr.get("profiles_created", 0)] + [x + 1 for x in nums])
+        ls.setdefault("profiles", {})["profile_basenames_deleted"] = []
+        ls[STATE_KEY] = {"migrated_at": stamp, "backup": None if a.no_backup else backup}
+        write_json(f"{staging}/Local State", ls)
+        if not any(r["secrets"] for _, _, r in report):
+            say("No encrypted values found. Arc key verification was unnecessary.")
 
-            # native messaging hosts (lets 1Password etc. talk to their desktop apps)
-            nm_src, nm_dst = f"{arc_ud}/NativeMessagingHosts", f"{dia_ud}/NativeMessagingHosts"
-            if os.path.isdir(nm_src):
-                os.makedirs(nm_dst, exist_ok=True)
-                for f in sorted(os.listdir(nm_src)):
-                    if f.endswith(".json") and not os.path.lexists(f"{nm_dst}/{f}"):
-                        shutil.copy2(f"{nm_src}/{f}", f"{nm_dst}/{f}")
-                        nm_copied.append(f)
+        # A manifest must be fully copied before it can become visible in Dia.
+        nm_src, nm_dst = f"{arc_ud}/NativeMessagingHosts", f"{dia_ud}/NativeMessagingHosts"
+        nm_stage = f"{staging}/NativeMessagingHosts"
+        nm_copied = []
+        if os.path.isdir(nm_src):
+            if os.path.islink(nm_dst):
+                die("Dia's NativeMessagingHosts is a symlink. Refusing to write through it.")
+            os.mkdir(nm_stage)
+            for f in sorted(os.listdir(nm_src)):
+                if f.endswith(".json") and not os.path.lexists(f"{nm_dst}/{f}"):
+                    shutil.copy2(f"{nm_src}/{f}", f"{nm_stage}/{f}")
+                    nm_copied.append(f)
 
-            # Local State
-            ls = read_json(f"{dia_ud}/Local State")
-            info = {}
-            for p in profiles:
-                e = dict(arc_ic.get(p) or {})
-                e.update({"name": labels[p], "is_using_default_name": False, "is_ephemeral": False,
-                          "force_signin_profile_locked": False})
-                info[dest[p]] = e
-            pr = ls.setdefault("profile", {})
-            pr["info_cache"] = info
-            pr["profiles_order"] = [dest[p] for p in profiles]
-            pr["last_used"] = "Default"
-            pr["last_active_profiles"] = ["Default"]
-            nums = [profile_num(x) for x in info if profile_num(x) is not None]
-            pr["profiles_created"] = max([pr.get("profiles_created", 0)] + [x + 1 for x in nums])
-            ls.setdefault("profiles", {})["profile_basenames_deleted"] = []
-            ls[STATE_KEY] = {"migrated_at": stamp, "backup": None if a.no_backup else backup}
-            write_json(f"{dia_ud}/Local State", ls)
-        except BaseException:
-            say("\nSomething went wrong while switching Dia over; restoring Dia as it was...")
-            for t in reversed(moved_in):
-                shutil.rmtree(t, ignore_errors=True)
-            for f in nm_copied:
-                try:
-                    os.remove(f"{dia_ud}/NativeMessagingHosts/{f}")
-                except OSError:
-                    pass
-            for orig, bk in reversed(moved_out):
-                if os.path.lexists(bk) and not os.path.lexists(orig):
-                    os.rename(bk, orig)
-            shutil.copy2(f"{backup}/Local State", f"{dia_ud}/Local State")
-            if set(os.listdir(backup)) <= {"Local State"}:
-                shutil.rmtree(backup, ignore_errors=True)  # nothing left in it after the restore
-            say("Dia restored. Arc was not changed.")
-            raise
+        check_plan()
+        os.mkdir(backup, mode=0o700)
+        moves = [(f"{dia_ud}/{x}", f"{backup}/{x}") for x in existing]
+        spc = f"{dia_root}/StorableProfileContainers.json"
+        if os.path.lexists(spc):
+            moves.append((spc, f"{backup}/StorableProfileContainers.json"))
+        moves.extend((f"{staging}/{x}", f"{dia_ud}/{x}") for x in dest.values())
+        if nm_copied:
+            if os.path.isdir(nm_dst):
+                moves.extend((f"{nm_stage}/{f}", f"{nm_dst}/{f}") for f in nm_copied)
+            else:
+                moves.append((nm_stage, nm_dst))
+        moves.extend([(f"{dia_ud}/Local State", f"{backup}/Local State"),
+                      (f"{staging}/Local State", f"{dia_ud}/Local State")])
+        switch_profiles(moves, backup)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
-    if a.no_backup:
-        shutil.rmtree(backup, ignore_errors=True)
-
     # ---- report
-    say("\nDone.")
-    say(f"  {'profile':28} {'folder':11} {'secrets':>8} {'failed':>6} {'bookmarks':>9} {'extensions':>10}")
-    failures = 0
+    say("\nMigration complete.")
+    say(f"  {'profile':28} {'folder':11} {'secrets':>8} {'bookmarks':>9} {'extensions':>10}")
     for label, folder, r in report:
-        say(f"  {label:28} {folder:11} {r['secrets']:8} {r['secret_failures']:6} {r['bookmarks']:9} {r['extensions']:10}")
-        failures += r["secret_failures"]
+        say(f"  {display_name(label):28} {folder:11} {r['secrets']:8} {r['bookmarks']:9} {r['extensions']:10}")
     for label, _, r in report:
         for name, why in r["skipped"]:
-            warn(f"{label}: extension '{name}' not migrated: {why}. Its data is still in the profile; "
+            warn(f"{display_name(label)}: extension '{display_name(name)}' not migrated: {why}. Its data is still in the profile; "
                  "install it from the Chrome Web Store to use it.")
-        for pr_ in r["problems"]:
-            warn(f"{label}: {pr_}")
-    if failures:
-        warn(f"{failures} encrypted values (cookies/passwords) could not be moved; those sites may need a new login.")
     if nm_copied:
         say("\nDesktop-app connections copied from Arc (native-messaging manifests):")
         for f in nm_copied:
             try:
                 prog = read_json(f"{dia_ud}/NativeMessagingHosts/{f}").get("path", "")
-            except Fail:
+            except (Fail, AttributeError):
                 prog = ""
-            note = "" if prog and os.path.exists(prog) else "  (its program isn't installed; harmless leftover)"
-            say(f"  - {f}{note}")
+            note = "" if isinstance(prog, str) and prog and os.path.exists(prog) else "  (its program isn't installed; harmless leftover)"
+            say(f"  - {display_name(f)}{note}")
     if not a.no_backup:
         say(f"\nDia's previous profiles are in: {backup}")
         say("To undo: quit Dia, delete the migrated profile folders in Dia's 'User Data', move the folders from")
         say("the backup back, and copy the backup's 'Local State' over Dia's.")
     say("\nOpen Dia and check a profile or two (unlock one wallet extension).")
     say("When happy, you can turn Dia Sync back on; it will upload this clean set.")
-    return 2 if failures else 0
+    if a.no_backup:
+        try:
+            shutil.rmtree(backup)
+        except OSError as e:
+            warn(f"Migration succeeded but backup cleanup failed at {backup}: {e}")
+    return 0
 
 
 def main():
@@ -831,16 +909,17 @@ def main():
     ap.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     ap.add_argument("--no-backup", action="store_true",
                     help="delete Dia's previous profiles after a successful run instead of keeping a backup")
+    ap.add_argument("--gui", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--arc-dir", default=f"{AS}/Arc", help=argparse.SUPPRESS)
     ap.add_argument("--dia-dir", default=f"{AS}/Dia", help=argparse.SUPPRESS)
     ap.add_argument("--test-no-quit", action="store_true", help=argparse.SUPPRESS)  # sandbox tests only
     a = ap.parse_args()
     try:
         sys.exit(run(a))
-    except Fail as e:
+    except (Fail, OSError, subprocess.CalledProcessError, EOFError) as e:
         sys.exit(f"\nERROR: {e}")
     except KeyboardInterrupt:
-        sys.exit("\nInterrupted. Dia was restored (or never changed). Arc was not changed.")
+        sys.exit("\nInterrupted. Check the migration status above before opening Dia.")
 
 
 if __name__ == "__main__":
