@@ -21,22 +21,21 @@ Arc is only read, never changed.
 1. **Turn off Dia Sync** in Dia Settings → Sync, and let it delete the synced data. If Sync stays on, Dia's servers put your old Dia profiles and extensions back on top of the migrated ones. You'll end up with duplicate profiles and extra extensions everywhere.
 2. **Open Dia once.** Sign in and **skip** any "Import from Arc/Chrome" offer, then quit Dia (⌘Q). The tool needs a Dia that has been set up once. Dia's own import is not needed and causes duplicates.
 3. **Update both browsers.** Dia must run the same or a newer Chromium than Arc, and the tool checks this.
-4. **Have Python available.** You need either [uv](https://docs.astral.sh/uv/) or Apple's command-line tools (`xcode-select --install`).
 
 ## Use the macOS assistant
 
-On macOS 13 or later, [download the latest release](https://github.com/boyuanx/arc2dia/releases/latest), unzip it, and open **Arc to Dia.app**. The app supports Apple silicon and Intel. It is ad hoc signed and has not been notarized by Apple, so macOS may block it. The first preview or migration needs an internet connection to install the Python dependency.
-
-To run from source, double-click **Arc2Dia.command** in Finder. The first launch builds the window using Apple’s Command Line Tools (`xcode-select --install`). The assistant uses the icons of the browsers installed on your Mac.
+On macOS 13 or later, [download the latest release](https://github.com/boyuanx/arc2dia/releases/latest), unzip it, and open **Arc to Dia.app**. The app supports Apple silicon and Intel. It is ad hoc signed and has not been notarized by Apple, so macOS may block it. The app includes Python and all its dependencies. Preview and migration work offline without installing developer tools.
 
 1. Choose **Preview** to inspect the profiles without quitting either browser.
 2. Confirm that you turned off Dia Sync. **Prepare Migration** quits both browsers and refreshes the plan.
 3. Review the profiles that will move into the backup. Choose **Migrate Profiles** or **Replace Dia Profiles** to proceed. You can still cancel at this point.
 4. Allow both Keychain prompts. Keep both browsers closed until the report appears. Use **Open Backup in Finder** to locate the previous profiles.
 
-The assistant always keeps the backup. To build a local Finder app with a copy of the current scripts, run `./Arc2Dia.command --build` and open `build/Arc to Dia.app`. Rebuild after changing the scripts. This local build still uses the Python setup below.
+The assistant always keeps the backup.
 
-## Command line
+## Run from source
+
+The following setup applies to source checkouts. The command line needs [uv](https://docs.astral.sh/uv/) or Apple’s Command Line Tools (`xcode-select --install`). Double-click **Arc2Dia.command** to compile the assistant with Apple’s tools and use the same Python setup as the CLI.
 
 ```bash
 cd arc2dia
@@ -87,6 +86,17 @@ Because the tool keeps Arc's exact extension versions, each extension's backgrou
 - **The tool skipped an extension.** Its data is still in the profile. Installing it from the Chrome Web Store (same extension) usually picks the data up again. Never remove an extension you want to keep, because removing it deletes its data.
 
 No warranty: this is tested against Arc and Dia on Chromium 159 (December 2026), using a sandbox copy of Dia's data plus the checks above. Run `--dry-run` first, and keep Arc installed until you've checked Dia.
+
+## Build a self-contained app
+
+Install Apple’s Command Line Tools and [uv](https://docs.astral.sh/uv/) on the build machine. The build downloads standalone CPython 3.13.11 and pinned binary packages for both architectures. The versions are in [bundle-python.sh](bundle-python.sh).
+
+```sh
+./Arc2Dia.command --release
+./test-bundle.sh "build/release/Arc to Dia.app"
+```
+
+Use `./Arc2Dia.command --build` for a local build with a host-native UI in `build/Arc to Dia.app`. Rebuild after changing the scripts.
 
 ## Local checks
 
